@@ -403,6 +403,20 @@ class TestSnapshotEquity:
         assert snap["equity"] == 0 and snap["cash"] == 4_290_502
         assert snap["total"] == 4_290_502, "매도대금 포함 예수금이 총자산에 반영"
 
+    def test_records_unmanaged_holdings_separately(self, monkeypatch, tmp_path):
+        """관리 외 보유(수동 매수)는 total에 넣지 않고 'other'에 수량·평단·종가로 남긴다."""
+        self._patch_snapshot_file(monkeypatch, tmp_path)
+        monkeypatch.setattr(jr, "get_account_holdings", lambda: [
+            {"ticker": "069500", "name": "KODEX 200", "qty": 2, "avg_price": 30000},
+            {"ticker": "390390", "name": "KODEX 미국반도체", "qty": 46, "avg_price": 39405},
+        ])
+        monkeypatch.setattr(jr, "get_current_price",
+                            lambda tk: {"current": 31000 if tk == "069500" else 40810})
+        monkeypatch.setattr(jr, "get_deposit_balance", lambda: 52_550)
+        snap = jr.snapshot_equity()
+        assert snap["total"] == 52_550 + 2 * 31000, "관리 외 보유는 봇 total에서 제외"
+        assert snap["other"] == {"390390": {"qty": 46, "avg": 39405, "price": 40810}}
+
     def test_skips_when_cash_lookup_fails(self, monkeypatch, tmp_path):
         """예수금·주문가능금액을 모두 못 구하면 0원으로 기록하지 말고 건너뛴다.
         (보유가 없을 때 total이 0원으로 남아 그래프가 바닥으로 꺾이던 문제)"""

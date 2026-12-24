@@ -266,8 +266,14 @@ def snapshot_equity() -> dict | None:
     바닥으로 꺾이는 것을 방지. holdings={}(정상 조회·빈 계좌=전량 매도)는 실제 상태이므로
     현금만 있는 스냅샷을 정상 기록한다.
     현금은 매도대금 포함 총 예수금(get_deposit_balance)으로 잡아, 방금 판 대금이
-    그래프에서 사라지지 않게 한다(주문가능금액은 정산 전이라 과소계상)."""
-    holdings, _ = _current_state()
+    그래프에서 사라지지 않게 한다(주문가능금액은 정산 전이라 과소계상).
+
+    같은 계좌의 관리 외 보유(수동 매수 등)는 total에 넣지 않고 'other'에 수량·평단·종가만
+    남긴다. 봇 종목을 팔아 관리 외 종목을 사면 봇 total이 줄어드는데, 대시보드가 이웃한
+    두 스냅샷의 'other' 수량 변화로 그 금액을 '내부 이동(입출금)'으로 보고 수익률에서 뺀다."""
+    raw = get_account_holdings()
+    holdings = (None if raw is None
+                else {h["ticker"]: h for h in raw if h["ticker"] in MANAGED_UNIVERSE})
 
     if holdings is None:
         log.error("[스냅샷] KIS 잔고조회 실패(API 장애) — 스냅샷 기록 건너뜀")
@@ -293,7 +299,14 @@ def snapshot_equity() -> dict | None:
     total  = _total_value(holdings, cash)
     equity = total - cash
     today  = datetime.now(KST).strftime("%Y-%m-%d")
-    snap = {"date": today, "total": total, "equity": equity, "cash": cash}
+    other = {}
+    for h in raw:
+        if h["ticker"] in MANAGED_UNIVERSE:
+            continue
+        info = get_current_price(h["ticker"])
+        other[h["ticker"]] = {"qty": h["qty"], "avg": h.get("avg_price", 0),
+                              "price": info["current"] if info else h.get("avg_price", 0)}
+    snap = {"date": today, "total": total, "equity": equity, "cash": cash, "other": other}
     with _POSITIONS_FLOCK:
         try:
             arr = []

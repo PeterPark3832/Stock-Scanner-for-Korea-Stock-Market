@@ -386,7 +386,8 @@ def _portfolio_snapshot() -> dict:
             "cost_basis": cost_basis, "unrealized_pnl": unrealized,
             "cash_weight": round(cash / total * 100, 1) if total else 0,
             "count": len(holdings), "last_rebalance": last_rebalance,
-            "other_holdings": other_holdings, "other_value": other_value}
+            "other_holdings": other_holdings, "other_value": other_value,
+            "account_total": total + other_value}
 
 def _rebalance_events() -> list[dict]:
     path = os.path.join(BASE_DIR, "rebalance_log.json")
@@ -416,6 +417,26 @@ def _equity_snapshots() -> list[dict]:
 # 분산 ETF 포트폴리오가 하루에 낼 수 있는 변동의 상한(현실적). 이를 넘는 일간 변화는
 # 시장 수익이 아니라 기록되지 않은 입출금으로 보고 TWR 체이닝에서 중립화한다.
 _IMPLAUSIBLE_DAILY_MOVE = 0.35
+
+def _internal_transfer(prev: dict, cur: dict) -> int:
+    """관리 외 보유 수량 변화로 추정한 봇 포트폴리오의 순유입(+)/유출(-) 금액.
+
+    같은 계좌에서 봇 종목을 팔아 관리 외 종목을 사면, 봇 total은 줄지만 계좌 밖으로 나간
+    돈은 없다. 봇 수익률 입장에선 '출금'이므로 TWR에서 중립화해야 한다.
+      · 매수: 매입원가 증가분(평단 x 수량) = 실제 매수금액 → 봇 현금 유출
+      · 매도: 줄어든 수량 x 종가 ≈ 매도대금 → 봇 현금 유입"""
+    flow = 0
+    for tk in set(prev) | set(cur):
+        p, c = prev.get(tk) or {}, cur.get(tk) or {}
+        pq, cq = p.get("qty", 0), c.get("qty", 0)
+        if cq > pq:
+            bought = cq * c.get("avg", 0) - pq * p.get("avg", 0)
+            if bought <= 0:   # 평단 정보 이상 → 종가로 근사
+                bought = (cq - pq) * c.get("price", 0)
+            flow -= bought
+        elif cq < pq:
+            flow += (pq - cq) * (c.get("price") or p.get("price", 0))
+    return int(flow)
 
 CASHFLOW_FILE = os.path.join(BASE_DIR, "cash_flows.json")
 _flow_lock = threading.Lock()
@@ -522,7 +543,11 @@ async def api_cashflow(request: Request, token: str = ""):
         return JSONResponse({"ok": False, "msg": "날짜 형식은 YYYY-MM-DD"}, status_code=400)
     if amount == 0:
         return JSONResponse({"ok": False, "msg": "금액을 입력하세요(입금 +, 출금 -)"}, status_code=400)
-    flows.append({"id": f"{d}_{int(time.time()*1000)}", "date": d, "amount": amount})
+    rec = {"id": f"{d}_{int(time.time()*1000)}", "date": d, "amount": amount}
+    memo = str(body.get("memo") or "").strip()[:60]
+    if memo:
+        rec["memo"] = memo
+    flows.append(rec)
     _save_cash_flows(flows)
     kind = "입금" if amount > 0 else "출금"
     return JSONResponse({"ok": True, "msg": f"{d} {kind} {abs(amount):,}원 기록됨"})
@@ -610,10 +635,16 @@ def api_rebalance_history(token: str = ""):
     snaps  = _equity_snapshots()
     # 일별 평가금액 포인트(스냅샷). 오늘은 09:00 스냅샷이 장중 매매/입금 전이라 실시간 값으로 덮어씀.
     points = {s["date"]: s.get("total", 0) for s in snaps if s.get("date")}
+    # 관리 외 보유 기록(있는 스냅샷만) — 봇↔관리 외 내부 이동 자동 감지용
+    others = {s["date"]: s["other"] for s in snaps if s.get("date") and "other" in s}
     today  = datetime.now(KST).strftime("%Y-%m-%d")
-    live_total = _portfolio_snapshot()["total"]
+    live = _portfolio_snapshot()
+    live_total = live["total"]
     if live_total:
         points[today] = live_total
+        if others:   # 오늘 total을 실시간으로 덮었으니 관리 외 보유도 실시간으로 맞춘다
+            others[today] = {h["ticker"]: {"qty": h["qty"], "avg": h["entry"], "price": h["price"]}
+                             for h in live.get("other_holdings", [])}
     full_dates = sorted(points)
     totals = [points[d] for d in full_dates]
     base = totals[0] if totals else 0
@@ -665,6 +696,14 @@ def api_rebalance_history(token: str = ""):
                 prev_snaps = [d for d in full_dates if d <= date_str]
                 if prev_snaps:
                     start_cf[prev_snaps[-1]] = start_cf.get(prev_snaps[-1], 0) + cf
+
+        # 봇 종목 ↔ 관리 외 종목 내부 이동: 두 스냅샷이 같은 시점에 잰 값이라 항상 당일 반영.
+        for i in range(1, len(full_dates)):
+            a, b = full_dates[i - 1], full_dates[i]
+            if a in others and b in others:
+                t = _internal_transfer(others[a], others[b])
+                if t:
+                    end_cf[b] = end_cf.get(b, 0) + t
 
         idx = 100.0
         twr_index = [100.0]
@@ -1087,6 +1126,9 @@ section.active{display:block}
   <div class="hero">
     <div class="hero-label">총 평가금액</div>
     <div class="hero-value" id="kpiTotal">--</div>
+    <div id="kpiAccountWrap" style="display:none;font-size:14px;color:var(--c-text2);margin:2px 0 6px">
+      계좌 전체 <b id="kpiAccount" style="color:var(--c-text)">--</b> <span style="font-size:12px">(관리 외 포함)</span>
+    </div>
     <div class="hero-delta up" id="kpiDelta">
       <span class="hero-arrow" id="kpiRetArrow"></span>
       <span id="kpiRet">--%</span>
@@ -1302,7 +1344,7 @@ section.active{display:block}
 <div class="modal-bg" id="cashflowModal">
   <div class="modal" style="width:460px;max-width:100%">
     <h3 style="display:flex;align-items:center;gap:8px"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v12M4 10h12"/></svg>입출금 기록</h3>
-    <div style="font-size:12px;color:var(--c-text2);margin:-4px 0 12px">입금/출금을 기록하면 수익률(TWR)·KOSPI 알파 계산에서 자동 제외됩니다. 입금은 +, 출금은 − 금액.</div>
+    <div style="font-size:12px;color:var(--c-text2);margin:-4px 0 12px">입금/출금을 기록하면 수익률(TWR)·KOSPI 알파 계산에서 자동 제외됩니다. 입금은 +, 출금은 − 금액. 같은 계좌에서 봇 종목 ↔ 관리 외 종목으로 옮긴 금액은 자동 반영되니 따로 기록하지 마세요.</div>
     <div class="form-group"><label class="form-label">날짜</label><input type="date" id="cfDate" class="form-input"></div>
     <div class="form-group"><label class="form-label">금액 (입금 +, 출금 −)</label><input type="number" id="cfAmount" class="form-input" placeholder="예: 500000 또는 -100000"></div>
     <button class="btn btn-primary" style="width:100%" onclick="addCashflow()">추가</button>
@@ -1553,6 +1595,7 @@ function renderOtherHoldings(list, total) {
   $("#otherCard").style.display = show ? "" : "none";
   $("#kpiOtherSep").style.display = show ? "" : "none";
   $("#kpiOtherWrap").style.display = show ? "" : "none";
+  $("#kpiAccountWrap").style.display = show ? "" : "none";
   if (!show) return;
   $("#kpiOther").textContent = won(total);
   $("#otherBody").innerHTML = list.map(h => {
@@ -1652,6 +1695,7 @@ function loadPortfolio() {
 
       renderAllocation(d.holdings || [], d.cash_weight || 0);
       renderOtherHoldings(d.other_holdings || [], d.other_value || 0);
+      $("#kpiAccount").textContent = won(d.account_total || d.total);
 
       // 다음 리밸런싱 D-day 배지 + 캘린더 하이라이트
       if (d.next_rebalance) {
@@ -1747,7 +1791,7 @@ function loadCashflows() {
     $("#cfList").innerHTML = flows.length ? flows.map(f=>{
       const dep = f.amount >= 0;
       return `<div class="flow-row">
-        <span>${f.date} <span class="badge ${dep?'badge-green':'badge-red'}" style="font-size:10px">${dep?'입금':'출금'}</span></span>
+        <span>${f.date} <span class="badge ${dep?'badge-green':'badge-red'}" style="font-size:10px">${dep?'입금':'출금'}</span>${f.memo?` <span style="color:var(--c-text2);font-size:11px">${escapeHtml(f.memo)}</span>`:''}</span>
         <span style="display:flex;align-items:center;gap:10px"><b style="color:${dep?'var(--c-up)':'var(--c-down)'}">${dep?'+':''}${f.amount.toLocaleString()}원</b>
         <button class="btn btn-outline btn-sm" onclick="deleteCashflow('${f.id}')">삭제</button></span>
       </div>`;

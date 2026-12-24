@@ -334,12 +334,13 @@ def _portfolio_snapshot() -> dict:
               for p in load_positions() if p.get("strategy") in STRATEGIES}
 
     kis = get_account_holdings()
-    rows = []   # {ticker, name, qty, entry}
+    rows = []    # {ticker, name, qty, entry} — 봇 관리 유니버스
+    others = []  # 같은 계좌의 관리 외 보유(수동 매수·눌림목 등)
     if kis is not None:
         for h in kis:
-            if h["ticker"] in MANAGED_UNIVERSE:
-                rows.append({"ticker": h["ticker"], "name": h["name"],
-                             "qty": h["qty"], "entry": h["avg_price"]})
+            r = {"ticker": h["ticker"], "name": h["name"],
+                 "qty": h["qty"], "entry": h["avg_price"]}
+            (rows if h["ticker"] in MANAGED_UNIVERSE else others).append(r)
     else:  # KIS 조회 실패 → positions.json 폴백
         for p in load_positions():
             if p.get("strategy") in STRATEGIES and p.get("quantity", 0) > 0:
@@ -367,11 +368,25 @@ def _portfolio_snapshot() -> dict:
         h["current_weight"] = round(h["value"] / total * 100, 1) if total else 0
     last_rebalance = max((p.get("entry_date", "") for p in load_positions()
                           if p.get("strategy") in STRATEGIES), default="")
+    # 관리 외 보유는 표시만 한다. 봇이 매매하지 않으므로 총평가·비중·리밸런싱 예산에
+    # 섞으면 목표 수량이 부풀고(팔 수 없는 자산을 예산으로 잡음) 수익률 그래프와도 어긋난다.
+    other_holdings, other_value = [], 0
+    for r in others:
+        live  = get_price(r["ticker"])
+        price = live["current"] if live else r["entry"]
+        val   = price * r["qty"]
+        other_value += val
+        other_holdings.append({"ticker": r["ticker"], "name": r["name"], "qty": r["qty"],
+                               "price": price, "value": val, "entry": r["entry"],
+                               "pnl_pct": round((price - r["entry"]) / r["entry"] * 100, 2)
+                                          if r["entry"] else None})
+    other_holdings.sort(key=lambda h: -h["value"])
     unrealized = round((equity - cost_basis) / cost_basis * 100, 2) if cost_basis else 0.0
     return {"holdings": holdings, "equity": equity, "cash": cash, "total": total,
             "cost_basis": cost_basis, "unrealized_pnl": unrealized,
             "cash_weight": round(cash / total * 100, 1) if total else 0,
-            "count": len(holdings), "last_rebalance": last_rebalance}
+            "count": len(holdings), "last_rebalance": last_rebalance,
+            "other_holdings": other_holdings, "other_value": other_value}
 
 def _rebalance_events() -> list[dict]:
     path = os.path.join(BASE_DIR, "rebalance_log.json")
@@ -1081,6 +1096,8 @@ section.active{display:block}
       <span>주식 <b id="kpiEquity">--</b></span>
       <span class="dot-sep"></span>
       <span>현금 <b id="kpiCash">--</b></span>
+      <span class="dot-sep" id="kpiOtherSep" style="display:none"></span>
+      <span id="kpiOtherWrap" style="display:none">관리 외 <b id="kpiOther">--</b></span>
     </div>
   </div>
 
@@ -1114,6 +1131,15 @@ section.active{display:block}
     <div class="reason-bar-list" id="allocRow">
       <div style="color:var(--c-text2);font-size:13px;padding:8px 0">데이터 로딩 중...</div>
     </div>
+  </div>
+
+  <!-- 같은 계좌의 봇 관리 외 보유 (표시 전용) -->
+  <div class="card" id="otherCard" style="margin-bottom:20px;display:none">
+    <div class="card-title">봇 관리 외 보유 <span style="font-weight:400;font-size:12px;color:var(--c-text2)">· 리밸런싱·총 평가금액에 포함되지 않음</span></div>
+    <table>
+      <thead><tr><th>종목</th><th style="text-align:right">수량</th><th style="text-align:right">현재가</th><th style="text-align:right">평가금액</th><th style="text-align:right">손익</th></tr></thead>
+      <tbody id="otherBody"></tbody>
+    </table>
   </div>
 
   <!-- Bot status + Calendar (secondary) -->
@@ -1520,6 +1546,27 @@ function renderAllocation(holdings, cashWeight) {
     </div>`).join("");
 }
 
+// ── 봇 관리 외 보유 (표시 전용) ────────────────────────────────
+const escapeHtml = t => String(t ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function renderOtherHoldings(list, total) {
+  const show = list.length > 0;
+  $("#otherCard").style.display = show ? "" : "none";
+  $("#kpiOtherSep").style.display = show ? "" : "none";
+  $("#kpiOtherWrap").style.display = show ? "" : "none";
+  if (!show) return;
+  $("#kpiOther").textContent = won(total);
+  $("#otherBody").innerHTML = list.map(h => {
+    const p = h.pnl_pct;
+    const pc = p == null ? "" : (p >= 0 ? "var(--c-up)" : "var(--c-down)");
+    const pt = p == null ? "-" : (p >= 0 ? "+" : "") + p.toFixed(2) + "%";
+    return `<tr><td>${escapeHtml(h.name)} <span style="color:var(--c-text2);font-size:12px">${h.ticker}</span></td>
+      <td style="text-align:right">${h.qty.toLocaleString()}</td>
+      <td style="text-align:right">${won(h.price)}</td>
+      <td style="text-align:right">${won(h.value)}</td>
+      <td style="text-align:right;color:${pc}">${pt}</td></tr>`;
+  }).join("");
+}
+
 // ── 평가금액 추이 (원) ─────────────────────────────────────────
 let equityChart = null;
 const wonShort = v => v >= 1e8 ? (v/1e8).toFixed(2)+"억" : v >= 1e4 ? Math.round(v/1e4).toLocaleString()+"만" : (v||0).toLocaleString();
@@ -1604,6 +1651,7 @@ function loadPortfolio() {
       if (ka) { ka.textContent = at ? "ON" : "OFF"; ka.style.color = at ? "var(--c-up)" : "var(--c-text2)"; }
 
       renderAllocation(d.holdings || [], d.cash_weight || 0);
+      renderOtherHoldings(d.other_holdings || [], d.other_value || 0);
 
       // 다음 리밸런싱 D-day 배지 + 캘린더 하이라이트
       if (d.next_rebalance) {

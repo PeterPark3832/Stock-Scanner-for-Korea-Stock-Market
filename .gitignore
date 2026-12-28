@@ -40,3 +40,10 @@ Thumbs.db
 cash_flows.json
 equity_snapshots.json
 rebalance_log.json
+
+# 로컬 배포 스크립트(서버 비밀번호·API 키 포함) — 절대 커밋 금지
+deploy_vultr.py
+
+# UI 점검용 스크린샷·임시 스크립트
+__*.png
+__fullcheck.py

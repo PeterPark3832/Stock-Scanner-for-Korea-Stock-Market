@@ -777,6 +777,7 @@ def dashboard(token: str = ""):
     return HTMLResponse(
         HTML.replace("__TOKEN__", token)
             .replace("__HOLIDAYS__", json.dumps(hols, ensure_ascii=False))
+            .replace("__REBAL_TIME__", read_env("REBALANCE_TIME", "10:00"))
     )
 
 # ── HTML — TeamHub 라이트 테마 ────────────────────────────────
@@ -1223,7 +1224,7 @@ section.active{display:block}
       </div>
       <div id="miniCal"></div>
       <div class="schedule-list">
-        <div class="schedule-item"><span class="schedule-time">매월 1일</span><span class="schedule-desc">첫 거래일 09:05 자동 리밸런싱</span></div>
+        <div class="schedule-item"><span class="schedule-time">매월 1일</span><span class="schedule-desc">첫 거래일 __REBAL_TIME__ 자동 리밸런싱</span></div>
         <div class="schedule-item"><span class="schedule-time">수시</span><span class="schedule-desc">대시보드 '리밸런싱' 탭에서 수동 실행</span></div>
         <div class="schedule-item"><span class="schedule-time">09:00</span><span class="schedule-desc">Heartbeat — 봇 생존 확인</span></div>
         <div class="schedule-item"><span class="schedule-time">15:40</span><span class="schedule-desc">장마감 평가금액 스냅샷</span></div>

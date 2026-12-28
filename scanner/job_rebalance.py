@@ -14,6 +14,7 @@ from scanner.config import (
     REBALANCE_LOG_FILE, EQUITY_SNAPSHOT_FILE, STRATEGY_KEY, REBALANCE_CASH_BUFFER,
 )
 from scanner.state import _POSITIONS_FLOCK
+from scanner import state
 from scanner.calendar import KST
 from scanner.notify import send_telegram
 from scanner.logger import log
@@ -191,6 +192,23 @@ def execute_rebalance() -> dict:
 
     sells = [r for r in plan["rows"] if r["diff_qty"] < 0]
     buys  = [r for r in plan["rows"] if r["diff_qty"] > 0]
+
+    # 자동매매 OFF면 주문하지 않고 계획만 알린다. 예전엔 이 게이트가 눌림목 잡에만 있어서
+    # AUTO_TRADE=false·/autotrade off로 꺼도 월간·수동 리밸런싱이 실주문을 냈다.
+    with state._auto_trade_lock:
+        auto_on = state._auto_trade_enabled
+    if not auto_on:
+        lines = "\n".join(
+            f"  · {'매수' if r['diff_qty'] > 0 else '매도'} {r['name']}({r['ticker']}) {abs(r['diff_qty'])}주"
+            for r in sells + buys)
+        send_telegram(
+            "📋 *리밸런싱 신호 — 자동매매 OFF라 주문하지 않음*\n"
+            f"총자산: {plan['total_value']:,}원 | 현금: {plan['cash']:,}원\n"
+            f"{lines or '  (주문 변경 없음)'}\n"
+            "실행하려면 자동매매를 켠 뒤 대시보드에서 수동 실행하세요."
+        )
+        log.info(f"[리밸런싱] 자동매매 OFF — 주문 생략 (계획 {len(sells) + len(buys)}건)")
+        return {"plan": plan, "orders": [], "skipped": "auto_trade_off"}
 
     # 매도 실현손익 계산용: 교체 전 리밸런싱 관리 포지션(전략 무관)의 평단
     from scanner.strategy_rebalance import STRATEGIES

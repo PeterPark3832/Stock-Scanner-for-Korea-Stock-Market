@@ -515,3 +515,35 @@ class TestFillPriceInstrumentation:
                            "avg_price": 10_150}}
         jr._reconcile_positions(plan, [], snap)
         assert calls == [], "스냅샷을 넘겼는데 잔고를 다시 조회함"
+
+
+class TestAutoTradeGate:
+    """회귀 방지: 자동매매 OFF인데 월간·수동 리밸런싱이 실주문을 내던 문제."""
+
+    def _setup(self, monkeypatch, auto_on):
+        monkeypatch.setattr(jr, "compute_target_weights", lambda key: [
+            {"ticker": "130680", "name": "원유", "weight": 100.0, "price": 7_000.0}])
+        monkeypatch.setattr(jr, "get_account_holdings", lambda: [])
+        monkeypatch.setattr(jr, "get_order_possible_cash", lambda t, p: 52_550)
+        monkeypatch.setattr(jr, "get_current_price", lambda tk: {"current": 7_000})
+        monkeypatch.setattr(jr.state, "_auto_trade_enabled", auto_on)
+        placed, sent = [], []
+        monkeypatch.setattr(jr, "place_order", lambda tk, side, qty, name="": (
+            placed.append((tk, side, qty)) or {"success": True, "order_no": "1", "qty": qty, "error": ""}))
+        monkeypatch.setattr(jr, "send_telegram", lambda m: sent.append(m))
+        monkeypatch.setattr(jr, "_reconcile_positions", lambda *a, **k: None)
+        monkeypatch.setattr(jr, "_record_rebalance_log", lambda *a, **k: None)
+        return placed, sent
+
+    def test_off_sends_signal_without_orders(self, monkeypatch):
+        placed, sent = self._setup(monkeypatch, auto_on=False)
+        res = jr.execute_rebalance()
+        assert placed == [], "자동매매 OFF인데 주문이 나감"
+        assert res["skipped"] == "auto_trade_off"
+        assert sent and "주문하지 않음" in sent[0] and "원유(130680) 7주" in sent[0]
+
+    def test_on_places_orders(self, monkeypatch):
+        placed, _ = self._setup(monkeypatch, auto_on=True)
+        monkeypatch.setattr("scanner.learn.run_learning", lambda: None)
+        jr.execute_rebalance()
+        assert placed == [("130680", "buy", 7)]
